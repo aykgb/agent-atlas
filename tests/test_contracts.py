@@ -196,6 +196,34 @@ class Contracts(unittest.TestCase):
         self.assertEqual(d.sources['agy'],1)
         self.assertEqual(collect(self.home).sources['agy'],1)
 
+    def test_agy_discovers_orca_isolated_brain_layout(self):
+        session='orca-conv'
+        base=f'.orca/agy-sessions/orca-root/brain/{session}/.system_generated/logs'
+        rows=[
+            dict(step_index=0,source='USER_EXPLICIT',type='USER_INPUT',created_at='2026-09-18T12:00:00Z',
+                 content='<USER_REQUEST>ORCAGY</USER_REQUEST>'),
+            dict(step_index=1,source='MODEL',type='PLANNER_RESPONSE',created_at='2026-09-18T12:00:01Z',
+                 input_tokens=8,output_tokens=4,content='ORCA答'),
+        ]
+        self.write(f'{base}/transcript.jsonl',rows)
+        full=self.write(f'{base}/transcript_full.jsonl',rows)
+        db=self.home/f'.orca/agy-sessions/orca-root/conversations/{session}.db'
+        db.parent.mkdir(parents=True)
+        con=sqlite3.connect(db)
+        con.execute('CREATE TABLE gen_metadata(idx INTEGER,data BLOB,size INTEGER)')
+        con.execute('INSERT INTO gen_metadata VALUES(?,?,?)',
+                    (0,pb_bytes(2,pb_varint(1))+pb_bytes(1,pb_bytes(19,b'orca-model')),0))
+        con.commit(); con.close()
+        found=stats_data.discover(self.home)
+        agy_paths=[path for agent,path in found if agent=='agy']
+        self.assertEqual(agy_paths,[full.resolve()])
+        data=collect(self.home)
+        self.assertEqual(data.sources['agy'],1)
+        self.assertEqual([(t['session'],t['model'],t['input']) for t in data.turns],
+                         [(session,'orca-model','ORCAGY')])
+        self.assertEqual([(u['model'],u['new'],u['out']) for u in data.usage],
+                         [('orca-model',8,4)])
+
     def test_agy_missing_model_db_still_reads_usage(self):
         path=self.write('.gemini/antigravity-cli/brain/no-db/.system_generated/logs/transcript.jsonl',[
             dict(step_index=0,source='USER_EXPLICIT',type='USER_INPUT',created_at='2026-09-18T12:00:00Z',

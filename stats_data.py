@@ -601,6 +601,9 @@ def discover(home=None):
         if agent == 'agy':
             # transcript.jsonl 会截断长正文/思考/工具内容，同目录优先读完整版 transcript_full.jsonl。
             paths.update(root.glob('.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl'))
+            # Orca 启动的 agy 会话把 brain 隔离在 ~/.orca/agy-sessions/<id>/brain/<conversation>/。
+            paths.update(root.glob('.orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl'))
+            paths.update(root.glob('.orca/agy-sessions/*/brain/*/.system_generated/logs/transcript_full.jsonl'))
             by_dir = {}
             for path in paths:
                 if path.name == 'transcript_full.jsonl' or path.parent not in by_dir:

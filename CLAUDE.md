@@ -73,7 +73,7 @@
 <important if="you are modifying log parsing, dedup, or aggregation logic">
 - README「数据来源与口径」是规格，tests/ 是它的可执行版本；改逻辑同时改这两处。
 - dsh：`inputTokens` 不含缓存读取，`outputTokens` 已含思考；注入消息并入当前轮「上下文」段、压缩摘要单独成轮，两者都不计词频。
-- agy：转录不带模型名，模型从同会话 `conversations/<id>.db` 的 `gen_metadata` protobuf 解出（`2`=step 范围，`1.19`=模型 key）；`CHECKPOINT` 没有 gen 行，沿用当前模型。
+- agy：转录不带模型名，模型从同会话 `conversations/<id>.db` 的 `gen_metadata` protobuf 解出（`2`=step 范围，`1.19`=模型 key）；`CHECKPOINT` 没有 gen 行，沿用当前模型。会话除 `~/.gemini/antigravity-cli/brain/*` 外，也可能在 Orca 隔离目录 `~/.orca/agy-sessions/*/brain/*`，两处都要发现。
 </important>
 
 ## 服务端（stats_server.py）

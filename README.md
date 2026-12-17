@@ -79,7 +79,7 @@ python3 stats-today.py --days 30 --json
 | OpenCode | `~/.local/share/opencode/opencode.db` | 旧版 `message`/`part` 与新版 `session_message`/`session_v2` 都读（可并存）；tokens 与模型按各自格式取值，正文、工具调用与结果来自 part / content |
 | Grok | `~/.grok/sessions/**/updates.jsonl` | turn_completed.usage.modelUsage 按模型拆分，缺少拆分时使用当前模型 |
 | dsh | `~/.dsh/sessions/*/session-*/session*.jsonl.zstd`（版本号高者优先） | assistant/message 的 model、usage；压缩摘要调用计入 compaction/summary 的 model、usage |
-| agy | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl`（缺失时回退 `transcript.jsonl`） | PLANNER_RESPONSE / CHECKPOINT 的 input_tokens、cache_read_tokens、output_tokens 与 created_at；模型从同会话 `conversations/<id>.db` 的 `gen_metadata` 解码（protobuf） |
+| agy | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` 与 Orca 隔离会话 `~/.orca/agy-sessions/*/brain/*/.system_generated/logs/transcript_full.jsonl`（缺失时回退 `transcript.jsonl`） | PLANNER_RESPONSE / CHECKPOINT 的 input_tokens、cache_read_tokens、output_tokens 与 created_at；模型从同会话 `conversations/<id>.db` 的 `gen_metadata` 解码（protobuf） |
 
 总量 = 新增输入 + 缓存写入 + 缓存读取 + 输出。会话列表每行的 token 消耗即该会话全部用量记录的总量，去重后一条用量只归属一个会话（同一记录出现在多个文件时归给标识字典序最小的会话，不重复计），该来源未勾选用量时显示「—」。新增输入不含缓存；Codex、Grok 输出已含思考，不重复相加；Pi、OpenCode 单独记录的 reasoning 与 output 相加；OMP 无独立 reasoning 项，output 已含思考（totalTokens = 四项之和，实测可验证）；agy 的 `input_tokens` 不含缓存读取、`output_tokens` 已含思考（只有 thinking 的 step output 仍非零），`CHECKPOINT` 用量同样计入。日期统一为本地时区。调用次数来自用量记录，Grok 使用 modelCalls。
 
@@ -96,4 +96,4 @@ Claude 同一消息的流式 usage 取各字段最大值，只计一次调用；
 node --check static/app.js
 ```
 
-测试覆盖八类日志的归属与去重、思考计量、输入输出配对、中文搜索与提示词长度过滤、词频范围、日历边界、本机增量更新（水位与 size 判断、文件删除、自动检查的挂钟计时）、dsh 的 zstd 解压与用量口径（缺失 zstd 时降级告警）、OMP 的用量口径（output 含思考、不与 reasoning 重复相加）与去重、agy 的转录用量与 protobuf 模型名（`<USER_REQUEST>` 提取、CHECKPOINT 去重）、远端指纹增量与重建回退、变化日志协议（改写/移动文件/删除/日志裁剪/旧协议兼容/仅用量跳过 turns）、同步失败保留、查询合并与轮次路由、用量起止日期过滤、会话列表分组排序分页与跨来源路由、会话 token 消耗（去重归属与远端用量勾选），以及 HTTP 的 Host / Origin 白名单、远端只读边界与静态资源的 ETag / 304。
+测试覆盖八类日志的归属与去重、思考计量、输入输出配对、中文搜索与提示词长度过滤、词频范围、日历边界、本机增量更新（水位与 size 判断、文件删除、自动检查的挂钟计时）、dsh 的 zstd 解压与用量口径（缺失 zstd 时降级告警）、OMP 的用量口径（output 含思考、不与 reasoning 重复相加）与去重、agy 的转录用量与 protobuf 模型名（`<USER_REQUEST>` 提取、CHECKPOINT 去重、Orca 隔离 brain 布局发现）、远端指纹增量与重建回退、变化日志协议（改写/移动文件/删除/日志裁剪/旧协议兼容/仅用量跳过 turns）、同步失败保留、查询合并与轮次路由、用量起止日期过滤、会话列表分组排序分页与跨来源路由、会话 token 消耗（去重归属与远端用量勾选），以及 HTTP 的 Host / Origin 白名单、远端只读边界与静态资源的 ETag / 304。
