@@ -41,7 +41,7 @@
 | 35 | 用量概览：固定 Agent 与模型颜色并区分三套色彩体系 | P2 | ✅ | [usage-color-systems.md](docs/tasks/usage-color-systems.md)：Token 构成/Agent/模型三套独立色系，各 Agent 与模型颜色恒定并同步到趋势、占比、排名与明细表；契约 69 项+node 检查+Chrome 实测通过 |
 | 36 | agy 优先索引完整转录（transcript_full.jsonl）与前端复制增强 | P1 | ✅ | [agy-full-transcript-and-copy.md](docs/tasks/agy-full-transcript-and-copy.md)：discover 优先读 transcript_full.jsonl、update_index 先删后插避免切换路径丢轮次、前端补「复制正文」与 copyText 降级；契约 71 项+node 检查+本机增量刷新实测通过（79/79 轮切至 full） |
 | 37 | 远端汇入流量优化一期：/api/export gzip 协商压缩 | P1 | ✅ | [sync-traffic-optimization.md](docs/tasks/sync-traffic-optimization.md)：Accept-Encoding（q 值/大小写）驱动 gzip level 6 协商，全量重拉 76MB→≈23MB；旧端点明文回退双向兼容；契约 73 项+服务重启实测通过（usage 页 221KB→54KB，四远端同步成功验证旧端明文回退） |
-| 38 | 远端汇入流量优化二期：变化日志定点增量同步 | P1 | ✅ | [sync-traffic-optimization.md](docs/tasks/sync-traffic-optimization.md)：`proto=2` + `turn_changes` 序号日志 + `export_epoch`/裁剪水位回退 + identity 批量定点补拉并原地保留行号 + cursor 探针校验 identity；旧协议与旧服务端回退兼容；契约 77 项通过 |
+| 38 | 远端汇入流量优化二期：变化日志定点增量同步 | P1 | ✅ | [sync-traffic-optimization.md](docs/tasks/sync-traffic-optimization.md)：`proto=2` + `turn_changes` 序号日志 + `export_epoch`/裁剪水位回退 + identity 批量定点补拉并原地保留行号 + cursor 探针校验 identity；旧协议与旧服务端回退兼容；契约 77 项通过；四远端升级重启后首次迁移同步 7.26s 全部成功，二次同步 0.47s |
 | 39 | 远端汇入流量优化三期：仅用量远端跳过 turns 拉取 | P2 | ✅ | [sync-traffic-optimization.md](docs/tasks/sync-traffic-optimization.md)：`sync_remote` 按 search 开关仅拉 usage 页，保留游标/协议元数据，重新启用会话索引后增量补齐；契约 77 项通过 |
 
 状态：空 = 待办，🔄 = 进行中，✅ = 完成；详情列为任务文档或提交号。

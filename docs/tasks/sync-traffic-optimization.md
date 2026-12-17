@@ -43,3 +43,8 @@
 
 - `sync_remote` 根据远端 `search`（勾选会话索引；词频会强制包含会话）决定是否拉 turns。仅用量时只请求 `/api/export?section=usage`（不携带 proto），不访问 turns，保留镜像既有游标与协议元数据；重新勾选会话索引后按上次游标/变化日志增量补齐（若日志已裁剪则回退全量）。
 - 验收：`test_usage_only_remote_skips_turns_and_catches_up_when_enabled` 覆盖首次仅用量、启用后全量回补、再次仅用量期间远端追加后重新启用走增量。
+
+## 部署与实测（2026-12-17）
+
+- 本机与四台远端（mini :38763、wrk-ubuntu :28763、wrk-windows :28764、vps :48763）均升级至 `92f662f` 并重启；四台远端带 `Accept-Encoding: gzip` 请求 `/api/export` 均返回 `Content-Encoding: gzip` 与 `protocol=2` 元数据（usage 页明文约 72KB → gzip 约 18.6KB）。
+- 首次同步（旧镜像向 `proto=2` 迁移，补齐 `turns.identity`）：四台全部成功，7.26s，轮次 574/1302/1688/165；随后二次同步 0.47s，全部无 `sync_error`，镜像 `protocol=2`、`export_epoch`、`cursor_identity` 已落库且 identity 无空值。
