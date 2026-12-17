@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import http.client
 import importlib.util
@@ -21,7 +22,7 @@ import stats_data
 from stats_data import Dataset, collect, usage_values
 from stats_server import (AUTO_REFRESH_SECONDS, LOOPBACK, SCHEMA_VERSION, Handler, Server, allowed_hosts,
                           changed_files, clean_local, clean_remotes, close_sources, connect, display_url,
-                          ensure_indexes, excluded_words, index_suffix, index_version, load_local,
+                          ensure_indexes, excluded_words, fetch_remote, index_suffix, index_version, load_local,
                           load_remotes, meta_value, open_sources, parse_args, period, query, rebuild,
                           remote_path, remote_status, remotes_payload, save_excluded, save_local,
                           save_remotes, sleep_until, sync_remote, sync_remotes, update_index)
@@ -613,6 +614,61 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             query(con,'/api/export',dict(section='nope'))
 
+    def test_export_gzip_negotiated_per_request(self):
+        self.write('.pi/agent/sessions/a.jsonl',[
+            dict(type='message',id='u',message=dict(role='user',content='gzip 甲')),
+            dict(type='message',id='a',message=dict(role='assistant',model='m',content=[dict(type='text',text='答')],usage=dict(input=5,output=1))),
+        ])
+        db=self.home/'index.sqlite'
+        rebuild(db,self.home)
+        server=Server(('127.0.0.1',0),Handler)
+        server.db=db
+        server.directory=self.home
+        server.allowed_names=allowed_hosts()
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client=http.client.HTTPConnection('127.0.0.1',server.server_address[1],timeout=5)
+        self.addCleanup(client.close)
+        client.request('GET','/api/export?section=usage',headers={'Accept-Encoding':'gzip'})
+        compressed=client.getresponse()
+        body=compressed.read()
+        self.assertEqual(compressed.status,200)
+        self.assertEqual(compressed.getheader('Content-Encoding'),'gzip')
+        plain=json.loads(gzip.decompress(body))
+        client.request('GET','/api/export?section=usage')
+        raw=client.getresponse()
+        body=raw.read()
+        self.assertEqual(raw.status,200)
+        self.assertIsNone(raw.getheader('Content-Encoding'))
+        self.assertEqual(json.loads(body),plain)
+        client.request('GET','/api/export?section=usage',headers={'Accept-Encoding':'gzip;q=0'})
+        no_gzip=client.getresponse()
+        no_gzip.read()
+        self.assertEqual(no_gzip.status,200)
+        self.assertIsNone(no_gzip.getheader('Content-Encoding'))
+        client.request('GET','/api/export?section=usage',headers={'Accept-Encoding':'GZIP'})
+        upper=client.getresponse()
+        upper.read()
+        self.assertEqual(upper.status,200)
+        self.assertEqual(upper.getheader('Content-Encoding'),'gzip')
+
+    def test_fetch_remote_sends_gzip_and_accepts_plain_response(self):
+        payloads=[json.dumps({'usage':[1,2]}).encode(),json.dumps({'usage':[3]}).encode()]
+        encodings=['gzip',None]
+        sent={}
+        def fake_urlopen(request,timeout=None):
+            sent['headers']=dict(request.headers)
+            raw=payloads.pop(0)
+            encoding=encodings.pop(0)
+            response=io.BytesIO(raw if encoding is None else gzip.compress(raw))
+            response.headers={} if encoding is None else {'Content-Encoding':encoding}
+            return response
+        with mock.patch('stats_server.urllib.request.urlopen',side_effect=fake_urlopen):
+            self.assertEqual(fetch_remote({'host':'127.0.0.1','port':1},'/api/export?section=usage'),{'usage':[1,2]})
+            self.assertEqual(sent['headers'].get('Accept-encoding'),'gzip')
+            self.assertEqual(fetch_remote({'host':'127.0.0.1','port':1},'/api/export?section=usage'),{'usage':[3]})
+
     def test_remotes_config_validates_dedupes_and_forces_words_to_search(self):
         path=self.home/'remotes.json'
         self.assertEqual(clean_remotes([
@@ -945,13 +1001,15 @@ class Contracts(unittest.TestCase):
         self.assertNotEqual(before['fingerprint'],after['fingerprint'])
         calls.clear()
         self.assertEqual(sync_remote(remote,directory,fetch)['turns'],2)
-        self.assertTrue(any('limit=500&cursor=0' in call for call in calls))
+        self.assertFalse(any('limit=500&cursor=0' in call for call in calls))
+        self.assertTrue(any('identities=' in call for call in calls))
         with closing(connect(remote_path(remote,directory))) as con:
             self.assertEqual(query(con,'/api/search',dict(q='ORIGINALWORD'))['total'],0)
             self.assertEqual(query(con,'/api/search',dict(q='EDITEDWORD'))['total'],1)
+            self.assertEqual(query(con,'/api/search',dict(q='BOUNDARYWORD'))['rows'][0]['id'],boundary_id)
         path.unlink()
         update_index(index,remote_home)
-        self.assertEqual(sync_remote(remote,directory,fetch)['turns'],1)
+        sync_remote(remote,directory,fetch)
         with closing(connect(remote_path(remote,directory))) as con:
             self.assertEqual(query(con,'/api/search',dict(q='BOUNDARYWORD'))['rows'][0]['id'],boundary_id)
         self.write('.pi/agent/sessions/b.jsonl',boundary+[
@@ -1786,6 +1844,214 @@ class Contracts(unittest.TestCase):
         for bad in (dict(sort='freq'),dict(kind='emoji'),dict(min_turns='0')):
             with self.assertRaises(ValueError):
                 query(con,'/api/words',bad,sources=sources)
+
+    def test_proto2_point_updates_last_turn_and_epoch_metadata_without_full_pull(self):
+        remote_home=self.home/'proto-remote'
+        remote_home.mkdir()
+        rows=[
+            dict(type='message',id='u1',message=dict(role='user',content='PROTO 甲')),
+            dict(type='message',id='a1',message=dict(role='assistant',model='rm',content=[dict(type='text',text='答一')],usage=dict(input=5,output=2))),
+            dict(type='message',id='u2',message=dict(role='user',content='PROTO 乙')),
+            dict(type='message',id='a2',message=dict(role='assistant',model='rm',content=[dict(type='text',text='旧答')],usage=dict(input=3,output=1))),
+        ]
+        self.remote_log(remote_home,rows)
+        remote_index=self.home/'proto-remote.sqlite'
+        rebuild(remote_index,remote_home)
+        fetch,calls=self.remote_fetch(remote_index)
+        remote=dict(host='proto.local',port=18763,enabled=True,usage=True,search=True,words=True)
+        directory=self.home/'proto-store'
+        directory.mkdir()
+        self.assertEqual(sync_remote(remote,directory,fetch)['turns'],2)
+        store=remote_path(remote,directory)
+        with closing(connect(store)) as con:
+            self.assertEqual(meta_value(con,'protocol'),2)
+            self.assertTrue(meta_value(con,'export_epoch'))
+            last_id=query(con,'/api/search',dict(q='旧答'))['rows'][0]['id']
+            self.assertEqual(meta_value(con,'change_seq'),0)
+        with closing(connect(remote_index)) as remote_con:
+            usage=query(remote_con,'/api/export',dict(section='usage',proto='2'))
+            self.assertEqual(usage['protocol'],2)
+            self.assertTrue(usage['epoch'])
+            self.assertTrue(usage['full_required'])
+            self.assertEqual(query(remote_con,'/api/export',dict(section='turns'))['turns'][0].keys(),
+                             {'id','agent','session','model','timestamp','input','output','source','fingerprint','terms'})
+            proto_turn=query(remote_con,'/api/export',dict(section='turns',proto='2'))['turns'][-1]
+            self.assertIn('identity',proto_turn)
+        # 仅改最后一个轮次的模型：既有 fingerprint 不含 model，靠变化日志定点补拉。
+        changed=[dict(r) for r in rows]
+        changed[-1]=dict(changed[-1],message=dict(changed[-1]['message'],model='rm-two'))
+        self.remote_log(remote_home,changed)
+        update_index(remote_index,remote_home)
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,fetch)['error'])
+        self.assertFalse(any('limit=500&cursor=0' in call for call in calls))
+        self.assertTrue(any('identities=' in call for call in calls))
+        with closing(connect(store)) as con:
+            turn=query(con,'/api/search',dict(q='PROTO 乙'))['rows'][0]
+            self.assertEqual(turn['id'],last_id)
+            self.assertIn('rm-two',turn['model'])
+            self.assertGreater(meta_value(con,'change_seq'),0)
+        # 改最后一个轮次正文：探针只校验 id+identity，不因内容变化退回全量。
+        changed[-1]=dict(changed[-1],message=dict(changed[-1]['message'],
+                        content=[dict(type='text',text='NEWOUTPUT')]))
+        self.remote_log(remote_home,changed)
+        update_index(remote_index,remote_home)
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,fetch)['error'])
+        self.assertFalse(any('limit=500&cursor=0' in call for call in calls))
+        self.assertTrue(any('identities=' in call for call in calls))
+        with closing(connect(store)) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='PROTO 乙'))['rows'][0]['id'],last_id)
+            self.assertEqual(query(con,'/api/search',dict(q='NEWOUTPUT'))['total'],1)
+            self.assertEqual(query(con,'/api/search',dict(q='旧答'))['total'],0)
+
+    def test_proto2_legacy_export_keeps_revision_fingerprint_and_old_server_fallback(self):
+        remote_home=self.home/'legacy-remote'
+        remote_home.mkdir()
+        rows=[
+            dict(type='message',id='u1',message=dict(role='user',content='OLD 甲')),
+            dict(type='message',id='u2',message=dict(role='user',content='OLD 乙')),
+        ]
+        self.remote_log(remote_home,rows)
+        remote_index=self.home/'legacy-remote.sqlite'
+        rebuild(remote_index,remote_home)
+        with closing(connect(remote_index)) as con:
+            old=query(con,'/api/export',dict(section='turns',limit='1'))['turns'][0]['fingerprint']
+            proto_before=query(con,'/api/export',dict(section='turns',limit='1',proto='2'))['turns'][0]['fingerprint']
+            self.assertNotIn('protocol',query(con,'/api/export',dict(section='usage')))
+        current=[dict(type='message',id='u1',message=dict(role='user',content='NEW 甲')),rows[1]]
+        self.remote_log(remote_home,current)
+        update_index(remote_index,remote_home)
+        with closing(connect(remote_index)) as con:
+            changed=query(con,'/api/export',dict(section='turns',limit='1'))['turns'][0]['fingerprint']
+            proto_after=query(con,'/api/export',dict(section='turns',limit='1',proto='2'))['turns'][0]['fingerprint']
+            self.assertNotEqual(old,changed)
+            self.assertNotEqual(proto_before,proto_after)
+            self.assertNotIn('protocol',query(con,'/api/export',dict(section='usage')))
+        # 模拟旧服务端（不认 proto）：新客户端走 legacy 全量/增量路径。
+        fetch,_=self.remote_fetch(remote_index)
+        calls=[]
+        def legacy_fetch(remote,path):
+            calls.append(path)
+            return fetch(remote,path.replace('&proto=2',''))
+        remote=dict(host='legacy.local',port=18763,enabled=True,usage=True,search=True,words=True)
+        directory=self.home/'legacy-store'
+        directory.mkdir()
+        self.assertIsNone(sync_remote(remote,directory,legacy_fetch)['error'])
+        self.assertTrue(any('limit=500&cursor=0' in call for call in calls))
+        with closing(connect(remote_path(remote,directory))) as con:
+            self.assertEqual(meta_value(con,'protocol'),None)
+            self.assertEqual(query(con,'/api/search',dict(q='NEW 甲'))['total'],1)
+        self.remote_log(remote_home,current+[dict(type='message',id='u3',message=dict(role='user',content='OLD 丙'))])
+        update_index(remote_index,remote_home)
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,legacy_fetch)['error'])
+        self.assertTrue(any('limit=500&cursor=' in call and 'cursor=0' not in call for call in calls))
+        with closing(connect(remote_path(remote,directory))) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='OLD 丙'))['total'],1)
+
+    def test_proto2_moved_file_with_same_identity_and_pruned_journal_fallback(self):
+        remote_home=self.home/'moved-remote'
+        remote_home.mkdir()
+        old=self.write('.pi/agent/sessions/a.jsonl',[
+            dict(type='message',id='u1',message=dict(role='user',content='MOVEDOLD'))],home=remote_home)
+        remote_index=self.home/'moved-remote.sqlite'
+        rebuild(remote_index,remote_home)
+        fetch,calls=self.remote_fetch(remote_index)
+        remote=dict(host='moved.local',port=18763,enabled=True,usage=True,search=True,words=True)
+        directory=self.home/'moved-store'
+        directory.mkdir()
+        self.assertEqual(sync_remote(remote,directory,fetch)['turns'],1)
+        store=remote_path(remote,directory)
+        with closing(connect(store)) as con:
+            old_turn=query(con,'/api/search',dict(q='MOVEDOLD'))['rows'][0]
+        # 同 stem 换目录：session/identity 相同，旧文件消失 + 新文件重建，远端行 id 复用。
+        old.unlink()
+        self.write('.pi/agent/sessions/sub/a.jsonl',[
+            dict(type='message',id='u1',message=dict(role='user',content='MOVEDNEW'))],home=remote_home)
+        update_index(remote_index,remote_home)
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,fetch)['error'])
+        self.assertFalse(any('limit=500&cursor=0' in call for call in calls))
+        self.assertTrue(any('identities=' in call for call in calls))
+        with closing(connect(store)) as con:
+            turn=query(con,'/api/search',dict(q='MOVEDNEW'))['rows'][0]
+            self.assertEqual(turn['id'],old_turn['id'])
+            self.assertEqual(query(con,'/api/search',dict(q='MOVEDOLD'))['total'],0)
+        # 第二次改写产生新 seq；裁掉/抬高变化日志水位后必须回退全量。
+        self.write('.pi/agent/sessions/sub/a.jsonl',[
+            dict(type='message',id='u1',message=dict(role='user',content='PRUNEDNEW'))],home=remote_home)
+        update_index(remote_index,remote_home)
+        with closing(sqlite3.connect(str(remote_index),timeout=30)) as raw:
+            seq=raw.execute('SELECT MAX(seq) FROM turn_changes').fetchone()[0]
+            raw.execute("UPDATE meta SET value=? WHERE key='changes_pruned_through'",(json.dumps(seq),))
+            raw.execute('DELETE FROM turn_changes')
+            raw.commit()
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,fetch)['error'])
+        self.assertTrue(any('limit=500&cursor=0' in call for call in calls))
+        with closing(connect(store)) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='PRUNEDNEW'))['total'],1)
+        # 同 id 复用但 identity 已换：探针必须识别出来并回退全量，避免漏掉新轮次。
+        (remote_home/'.pi/agent/sessions/sub/a.jsonl').unlink()
+        self.write('.pi/agent/sessions/other/a.jsonl',[
+            dict(type='message',id='u2',message=dict(role='user',content='DIFFIDENT'))],home=remote_home)
+        update_index(remote_index,remote_home)
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,fetch)['error'])
+        self.assertTrue(any('limit=500&cursor=0' in call for call in calls))
+        with closing(connect(store)) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='DIFFIDENT'))['total'],1)
+            self.assertEqual(query(con,'/api/search',dict(q='PRUNEDNEW'))['total'],0)
+
+    def test_usage_only_remote_skips_turns_and_catches_up_when_enabled(self):
+        remote_home=self.home/'usage-remote'
+        remote_home.mkdir()
+        rows=[
+            dict(type='message',id='u1',message=dict(role='user',content='USAGEWORD')),
+            dict(type='message',id='a1',message=dict(role='assistant',model='rm',content=[dict(type='text',text='答')],usage=dict(input=7,output=2))),
+        ]
+        self.remote_log(remote_home,rows)
+        remote_index=self.home/'usage-remote.sqlite'
+        rebuild(remote_index,remote_home)
+        fetch,calls=self.remote_fetch(remote_index)
+        remote=dict(host='usage.local',port=18763,enabled=True,usage=True,search=False,words=False)
+        directory=self.home/'usage-store'
+        directory.mkdir()
+        status=sync_remote(remote,directory,fetch)
+        self.assertIsNone(status['error'])
+        self.assertEqual(status['turns'],0)
+        self.assertTrue(calls)
+        self.assertTrue(all('proto=' not in call and 'section=usage' in call for call in calls))
+        self.assertFalse(any('section=turns' in call for call in calls))
+        store=remote_path(remote,directory)
+        with closing(connect(store)) as con:
+            self.assertEqual(con.execute('SELECT COUNT(*) FROM turns').fetchone()[0],0)
+            self.assertEqual(query(con,'/api/usage',dict(start=TS[:10],end=TS[:10]))['rows'][0]['total'],9)
+        # 打开会话索引：首次回补全量轮次。
+        calls.clear()
+        enabled=dict(remote,search=True)
+        self.assertEqual(sync_remote(enabled,directory,fetch)['turns'],1)
+        self.assertTrue(any('limit=500&cursor=0' in call for call in calls))
+        with closing(connect(store)) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='USAGEWORD'))['total'],1)
+            cursor_before=meta_value(con,'cursor')
+        # 仅用量期间远端继续追加，再打开后走增量补齐，不重新全量。
+        self.remote_log(remote_home,rows+[
+            dict(type='message',id='u2',message=dict(role='user',content='USAGENEW'))])
+        update_index(remote_index,remote_home)
+        calls.clear()
+        self.assertIsNone(sync_remote(remote,directory,fetch)['error'])
+        self.assertFalse(any('section=turns' in call for call in calls))
+        with closing(connect(store)) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='USAGENEW'))['total'],0)
+        calls.clear()
+        self.assertEqual(sync_remote(enabled,directory,fetch)['turns'],2)
+        self.assertFalse(any('limit=500&cursor=0' in call for call in calls))
+        self.assertTrue(any(f'cursor={cursor_before}' in call and 'limit=500' in call for call in calls))
+        with closing(connect(store)) as con:
+            self.assertEqual(query(con,'/api/search',dict(q='USAGENEW'))['total'],1)
+            self.assertEqual(query(con,'/api/search',dict(q='USAGEWORD'))['total'],1)
 
 
 if __name__=='__main__':

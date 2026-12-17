@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local usage dashboard and conversation index."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -25,6 +26,8 @@ EXCLUDE_FILE = ROOT / 'words-exclude.txt'
 REMOTES_FILE = ROOT / 'remotes.json'
 LOCAL_FILE = ROOT / 'local.json'
 SCHEMA_VERSION = 5
+EXPORT_PROTOCOL = 2
+CHANGE_RETENTION_SECONDS = 7 * 24 * 3600
 AUTO_REFRESH_SECONDS = 30 * 60
 AUTO_REFRESH_STEP_SECONDS = 60
 MAX_BODY_BYTES = 1024 * 1024
@@ -35,6 +38,7 @@ DEFAULT_ALLOWED = ('100.64.216.70',)
 EXTRA_INDEXES = """
 CREATE INDEX IF NOT EXISTS turn_session ON turns(agent,session,timestamp);
 CREATE INDEX IF NOT EXISTS turn_time ON turns(timestamp DESC,id DESC);
+CREATE TABLE IF NOT EXISTS turn_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,identity TEXT NOT NULL,deleted INTEGER NOT NULL,at INTEGER NOT NULL);
 """
 
 SCHEMA = """
@@ -180,8 +184,14 @@ def fetch_remote(remote, path, timeout=30):
     host = remote['host']
     if ':' in host and not host.startswith('['):
         host = '[' + host + ']'
-    with urllib.request.urlopen(f"http://{host}:{remote['port']}{path}", timeout=timeout) as response:
-        return json.load(response)
+    request = urllib.request.Request(f"http://{host}:{remote['port']}{path}",
+                                     headers={'Accept-Encoding': 'gzip'})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+        # 旧端点不认 Accept-Encoding 时返回明文，按响应头判断避免误解压。
+        if response.headers.get('Content-Encoding') == 'gzip':
+            raw = gzip.decompress(raw)
+        return json.loads(raw)
 
 
 def remote_key(remote):
@@ -304,7 +314,15 @@ def insert_turn(con, agent, session, model, timestamp, text, output, source,
     return row.lastrowid
 
 
+def record_turn_change(con, identity, deleted):
+    if identity:
+        con.execute('INSERT INTO turn_changes(identity,deleted,at) VALUES(?,?,?)',
+                    (identity, 1 if deleted else 0, int(time.time() * 1000)))
+
+
 def delete_file_rows(con, path):
+    for row in con.execute('SELECT identity FROM turns WHERE file=?', (path,)):
+        record_turn_change(con, row['identity'], True)
     con.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM turns WHERE file=?)', (path,))
     con.execute('DELETE FROM terms WHERE turn_id IN (SELECT id FROM turns WHERE file=?)', (path,))
     con.execute('DELETE FROM turns WHERE file=?', (path,))
@@ -346,6 +364,7 @@ def store_dataset(con, source_path, data, searchable=True, identities=None, incr
                     and old_terms[previous['id']] == dict(terms)):
                 continue
             delete_turn_rows(con, [previous['id']])
+            record_turn_change(con, previous['identity'] or identity, False)
             revised = True
         elif identities is not None:
             if identity in identities:
@@ -358,7 +377,15 @@ def store_dataset(con, source_path, data, searchable=True, identities=None, incr
         insert_turn(con, t['agent'], t['session'], t['model'], t['timestamp'], t['input'], t['output'],
                     t['source'], terms, searchable, source_path, identity,
                     turn_id=previous['id'] if previous is not None else None)
+        if previous is None and incremental:
+            # 文件切换/删除后重建同一轮次时，补一条存活事件，避免增量方只看到删除而漏掉新行。
+            latest = con.execute('SELECT deleted FROM turn_changes WHERE identity=? ORDER BY seq DESC LIMIT 1',
+                                 (identity,)).fetchone()
+            if latest and latest[0]:
+                record_turn_change(con, identity, False)
     if existing:
+        for row in existing.values():
+            record_turn_change(con, row['identity'], True)
         delete_turn_rows(con, [row['id'] for row in existing.values()])
         revised = True
     con.executemany('INSERT INTO file_usage VALUES(?,?,?,?,?,?,?,?,?,?,?)',
@@ -401,7 +428,15 @@ def write_meta(con, indexed_at, revised=False):
         sources[row['agent']] += 1
         warnings.extend(json.loads(row['warnings']))
     revision = secrets.token_hex(8) if revised else meta_value(con, 'export_revision', '')
+    epoch = meta_value(con, 'export_epoch', '') or secrets.token_hex(8)
+    floor = int(meta_value(con, 'changes_pruned_through', 0) or 0)
+    cutoff = int(time.time() * 1000) - CHANGE_RETENTION_SECONDS * 1000
+    pruned = con.execute('SELECT MAX(seq) FROM turn_changes WHERE at < ?', (cutoff,)).fetchone()[0]
+    if pruned:
+        con.execute('DELETE FROM turn_changes WHERE seq <= ?', (pruned,))
+        floor = max(floor, pruned)
     meta = dict(version=SCHEMA_VERSION, indexed_at=indexed_at, export_revision=revision,
+                export_epoch=epoch, changes_pruned_through=floor,
                 updated=datetime.now().astimezone().isoformat(),
                 warnings=warnings, sources=dict(sources), agents=TOOLS)
     con.execute('DELETE FROM meta')
@@ -416,6 +451,9 @@ def ensure_indexes(path):
     try:
         with con:
             con.executescript(EXTRA_INDEXES)
+            if not con.execute("SELECT 1 FROM meta WHERE key='export_epoch'").fetchone():
+                con.execute("INSERT INTO meta VALUES('export_epoch',?)",
+                            (json.dumps(secrets.token_hex(8)),))
     except sqlite3.Error:
         pass
     finally:
@@ -545,6 +583,38 @@ def remote_turn_signature(turn):
     return hashlib.sha256(material.encode()).digest()
 
 
+def remote_turn_source(remote, turn):
+    return f"{remote['host']}:{remote['port']} · " + (turn.get('source') or '')
+
+
+def insert_remote_turn(con, remote, turn, turn_id=None):
+    terms = [(t['term'], t['count']) for t in turn.get('terms', [])]
+    insert_turn(con, turn['agent'], turn['session'], turn['model'], turn['timestamp'],
+                turn['input'], turn['output'], remote_turn_source(remote, turn),
+                terms, True, None, turn.get('identity'), turn.get('fingerprint'), turn_id=turn_id)
+
+
+def upsert_identity_turn(con, remote, turn):
+    identity = turn.get('identity')
+    if not identity:
+        raise ValueError('导出轮次缺少 identity')
+    ids = [row['id'] for row in con.execute('SELECT id FROM turns WHERE identity=?', (identity,))]
+    if ids:
+        if len(ids) > 1:
+            delete_turn_rows(con, ids[1:])
+        delete_turn_rows(con, [ids[0]])
+        insert_remote_turn(con, remote, turn, turn_id=ids[0])
+    else:
+        insert_remote_turn(con, remote, turn)
+    return identity
+
+
+def delete_identity_turns(con, identity):
+    ids = [row['id'] for row in con.execute('SELECT id FROM turns WHERE identity=?', (identity,))]
+    if ids:
+        delete_turn_rows(con, ids)
+
+
 def sync_remote(remote, directory, fetch=fetch_remote):
     path = remote_path(remote, directory)
     status = {'host': remote['host'], 'port': remote['port'], 'updated': None, 'cursor': 0,
@@ -568,7 +638,17 @@ def sync_remote(remote, directory, fetch=fetch_remote):
         try:
             cursor = int(meta_value(con, 'cursor') or 0)
             cursor_fp = meta_value(con, 'cursor_fingerprint')
-            page = fetch(remote, '/api/export?section=usage')
+            cursor_identity = meta_value(con, 'cursor_identity')
+            local_protocol = int(meta_value(con, 'protocol') or 0)
+            local_epoch = meta_value(con, 'export_epoch')
+            local_seq = int(meta_value(con, 'change_seq') or 0)
+            pull_turns = remote.get('search', True)
+            if pull_turns:
+                epoch_param = local_epoch if isinstance(local_epoch, str) else ''
+                usage_path = f'/api/export?section=usage&proto={EXPORT_PROTOCOL}&since={local_seq}&epoch={epoch_param}'
+            else:
+                usage_path = '/api/export?section=usage'
+            page = fetch(remote, usage_path)
             updated = (page.get('meta') or {}).get('updated')
             # sources（按 agent 的文件数）只在带 meta 的页里；usage 页总带，turns 首页在 cursor=0 时带。
             sources = (page.get('meta') or {}).get('sources') or {}
@@ -581,48 +661,138 @@ def sync_remote(remote, directory, fetch=fetch_remote):
             con.executemany('INSERT INTO session_usage VALUES(?,?,?,?,?,?,?)',
                             [(r['agent'], r['session'], r['new'], r['cc'], r['cr'], r['out'], r['msgs'])
                              for r in page.get('sessions') or []])
-            stable = False
-            if cursor:
-                probe = fetch(remote, f'/api/export?section=turns&cursor={cursor - 1}&limit=1')
-                first = (probe.get('turns') or [None])[0]
-                stable = bool(first) and first.get('id') == cursor and first.get('fingerprint') == cursor_fp
-            remaining, old_terms = defaultdict(list), defaultdict(dict)
-            if not stable:
-                for turn in con.execute('SELECT id,agent,session,model,timestamp,input,output,source,fingerprint FROM turns'):
-                    remaining[remote_turn_signature(turn)].append((turn['id'], turn['fingerprint']))
-                for term in con.execute('SELECT turn_id,term,count FROM terms'):
-                    old_terms[term['turn_id']][term['term']] = term['count']
-                cursor, cursor_fp = 0, None
-            while True:
-                page = fetch(remote, f'/api/export?section=turns&limit=500&cursor={cursor}')
-                turns = page.get('turns') or []
-                if page.get('meta'):
-                    updated = page['meta'].get('updated')
-                    sources = page['meta'].get('sources') or sources
-                for turn in turns:
-                    terms = [(t['term'], t['count']) for t in turn.get('terms', [])]
-                    source = f"{remote['host']}:{remote['port']} · " + (turn.get('source') or '')
-                    candidates = remaining.get(remote_turn_signature({**turn, 'source': source})) if not stable else None
-                    if candidates:
-                        rowid, fingerprint = candidates.pop()
-                        if fingerprint != turn.get('fingerprint'):
-                            con.execute('UPDATE turns SET fingerprint=? WHERE id=?', (turn.get('fingerprint'), rowid))
-                        if old_terms[rowid] != dict(terms):
-                            con.execute('DELETE FROM terms WHERE turn_id=?', (rowid,))
-                            con.executemany('INSERT INTO terms VALUES(?,?,?)', [(term, rowid, count) for term, count in terms])
-                    else:
-                        insert_turn(con, turn['agent'], turn['session'], turn['model'], turn['timestamp'],
-                                    turn['input'], turn['output'], source,
-                                    terms, True, None, None, turn.get('fingerprint'))
-                    cursor, cursor_fp = turn['id'], turn.get('fingerprint')
-                if not page.get('cursor') or not turns:
-                    break
-            if not stable:
-                delete_turn_rows(con, [rowid for candidates in remaining.values() for rowid, _ in candidates])
             synced_at = datetime.now().astimezone().isoformat()
-            meta = dict(version=SCHEMA_VERSION, host=remote['host'], port=remote['port'],
-                        updated=updated, sources=sources,
-                        cursor=cursor or 0, cursor_fingerprint=cursor_fp, synced_at=synced_at, sync_error='')
+            if not pull_turns:
+                preserved = {key: meta_value(con, key) for key in
+                             ('cursor', 'cursor_fingerprint', 'cursor_identity', 'protocol', 'export_epoch', 'change_seq')}
+                meta = dict(version=SCHEMA_VERSION, host=remote['host'], port=remote['port'],
+                            updated=updated, sources=sources, synced_at=synced_at, sync_error='')
+                meta.update({key: value for key, value in preserved.items() if value is not None})
+                con.execute('DELETE FROM meta')
+                con.executemany('INSERT INTO meta VALUES(?,?)', [(k, json.dumps(v, ensure_ascii=False)) for k, v in meta.items()])
+                con.execute('COMMIT')
+                status.update(updated=updated, cursor=cursor, synced_at=synced_at,
+                              turns=con.execute('SELECT count(*) FROM turns').fetchone()[0])
+                return status
+            proto2 = page.get('protocol') == EXPORT_PROTOCOL
+            if not proto2:
+                stable = False
+                if cursor:
+                    probe = fetch(remote, f'/api/export?section=turns&cursor={cursor - 1}&limit=1')
+                    first = (probe.get('turns') or [None])[0]
+                    stable = bool(first) and first.get('id') == cursor and first.get('fingerprint') == cursor_fp
+                remaining, old_terms = defaultdict(list), defaultdict(dict)
+                if not stable:
+                    for turn in con.execute('SELECT id,agent,session,model,timestamp,input,output,source,fingerprint FROM turns'):
+                        remaining[remote_turn_signature(turn)].append((turn['id'], turn['fingerprint']))
+                    for term in con.execute('SELECT turn_id,term,count FROM terms'):
+                        old_terms[term['turn_id']][term['term']] = term['count']
+                    cursor, cursor_fp = 0, None
+                while True:
+                    page = fetch(remote, f'/api/export?section=turns&limit=500&cursor={cursor}')
+                    turns = page.get('turns') or []
+                    if page.get('meta'):
+                        updated = page['meta'].get('updated')
+                        sources = page['meta'].get('sources') or sources
+                    for turn in turns:
+                        terms = [(t['term'], t['count']) for t in turn.get('terms', [])]
+                        source = remote_turn_source(remote, turn)
+                        candidates = remaining.get(remote_turn_signature({**turn, 'source': source})) if not stable else None
+                        if candidates:
+                            rowid, fingerprint = candidates.pop()
+                            if fingerprint != turn.get('fingerprint'):
+                                con.execute('UPDATE turns SET fingerprint=? WHERE id=?', (turn.get('fingerprint'), rowid))
+                            if old_terms[rowid] != dict(terms):
+                                con.execute('DELETE FROM terms WHERE turn_id=?', (rowid,))
+                                con.executemany('INSERT INTO terms VALUES(?,?,?)', [(term, rowid, count) for term, count in terms])
+                        else:
+                            insert_remote_turn(con, remote, turn)
+                        cursor, cursor_fp = turn['id'], turn.get('fingerprint')
+                    if not page.get('cursor') or not turns:
+                        break
+                if not stable:
+                    delete_turn_rows(con, [rowid for candidates in remaining.values() for rowid, _ in candidates])
+                meta = dict(version=SCHEMA_VERSION, host=remote['host'], port=remote['port'],
+                            updated=updated, sources=sources,
+                            cursor=cursor or 0, cursor_fingerprint=cursor_fp, synced_at=synced_at, sync_error='')
+            else:
+                server_epoch = page.get('epoch') or ''
+                server_seq = int(page.get('change_seq') or 0)
+                floor = int(page.get('changes_floor') or 0)
+                full_required = (bool(page.get('full_required')) or local_protocol != EXPORT_PROTOCOL
+                                 or local_epoch != server_epoch or local_seq < floor)
+                if not full_required and cursor:
+                    probe = fetch(remote, f'/api/export?section=turns&cursor={cursor - 1}&limit=1&proto={EXPORT_PROTOCOL}')
+                    first = (probe.get('turns') or [None])[0]
+                    if not (first and first.get('id') == cursor and first.get('identity') == cursor_identity):
+                        full_required = True
+                if full_required:
+                    remaining, old_terms = defaultdict(list), defaultdict(dict)
+                    for turn in con.execute('SELECT id,agent,session,model,timestamp,input,output,source,fingerprint FROM turns'):
+                        remaining[remote_turn_signature(turn)].append((turn['id'], turn['fingerprint']))
+                    for term in con.execute('SELECT turn_id,term,count FROM terms'):
+                        old_terms[term['turn_id']][term['term']] = term['count']
+                    cursor, cursor_fp, cursor_identity = 0, None, None
+                    while True:
+                        page = fetch(remote, f'/api/export?section=turns&limit=500&cursor={cursor}&proto={EXPORT_PROTOCOL}')
+                        turns = page.get('turns') or []
+                        if page.get('meta'):
+                            updated = page['meta'].get('updated')
+                            sources = page['meta'].get('sources') or sources
+                        for turn in turns:
+                            terms = [(t['term'], t['count']) for t in turn.get('terms', [])]
+                            source = remote_turn_source(remote, turn)
+                            candidates = remaining.get(remote_turn_signature({**turn, 'source': source}))
+                            if candidates:
+                                rowid, fingerprint = candidates.pop()
+                                if not turn.get('identity'):
+                                    raise ValueError('导出轮次缺少 identity')
+                                con.execute('UPDATE turns SET fingerprint=?,identity=? WHERE id=?',
+                                            (turn.get('fingerprint'), turn.get('identity'), rowid))
+                                if old_terms[rowid] != dict(terms):
+                                    con.execute('DELETE FROM terms WHERE turn_id=?', (rowid,))
+                                    con.executemany('INSERT INTO terms VALUES(?,?,?)', [(term, rowid, count) for term, count in terms])
+                            else:
+                                if not turn.get('identity'):
+                                    raise ValueError('导出轮次缺少 identity')
+                                insert_remote_turn(con, remote, turn)
+                            cursor, cursor_fp = turn['id'], turn.get('fingerprint')
+                            cursor_identity = turn.get('identity')
+                        if not page.get('cursor') or not turns:
+                            break
+                    delete_turn_rows(con, [rowid for candidates in remaining.values() for rowid, _ in candidates])
+                else:
+                    changes = page.get('changes') or []
+                    deleted = [item['identity'] for item in changes if item.get('deleted')]
+                    alive = [item['identity'] for item in changes if not item.get('deleted')]
+                    for identity in deleted:
+                        delete_identity_turns(con, identity)
+                    returned = set()
+                    for start in range(0, len(alive), 200):
+                        batch = alive[start:start + 200]
+                        response = fetch(remote, f'/api/export?section=turns&proto={EXPORT_PROTOCOL}&identities=' + ','.join(batch))
+                        for turn in response.get('turns') or []:
+                            returned.add(upsert_identity_turn(con, remote, turn))
+                    for identity in alive:
+                        if identity not in returned:
+                            delete_identity_turns(con, identity)
+                    while True:
+                        page = fetch(remote, f'/api/export?section=turns&limit=500&cursor={cursor}&proto={EXPORT_PROTOCOL}')
+                        turns = page.get('turns') or []
+                        if page.get('meta'):
+                            updated = page['meta'].get('updated')
+                            sources = page['meta'].get('sources') or sources
+                        for turn in turns:
+                            upsert_identity_turn(con, remote, turn)
+                            cursor, cursor_fp = turn['id'], turn.get('fingerprint')
+                            cursor_identity = turn.get('identity')
+                        if not page.get('cursor') or not turns:
+                            break
+                meta = dict(version=SCHEMA_VERSION, host=remote['host'], port=remote['port'],
+                            updated=updated, sources=sources,
+                            cursor=cursor or 0, cursor_fingerprint=cursor_fp, cursor_identity=cursor_identity,
+                            synced_at=synced_at, sync_error='',
+                            protocol=EXPORT_PROTOCOL, export_epoch=server_epoch, change_seq=server_seq)
             con.execute('DELETE FROM meta')
             con.executemany('INSERT INTO meta VALUES(?,?)', [(k, json.dumps(v, ensure_ascii=False)) for k, v in meta.items()])
             con.execute('COMMIT')
@@ -1486,7 +1656,8 @@ def query_session(sources, p):
 def query(con, endpoint, p, exclude=(), writable=True, sources=None):
     sources = sources or [Source('local', '本机', con)]
     if endpoint == '/api/meta':
-        result = {r['key']: json.loads(r['value']) for r in con.execute("SELECT * FROM meta WHERE key NOT IN ('version','indexed_at','export_revision')")}
+        result = {r['key']: json.loads(r['value']) for r in con.execute(
+            "SELECT * FROM meta WHERE key NOT IN ('version','indexed_at','export_revision','export_epoch','changes_pruned_through')")}
         turns = sessions = 0
         models = defaultdict(int)
         counts = defaultdict(int)
@@ -1512,37 +1683,82 @@ def query(con, endpoint, p, exclude=(), writable=True, sources=None):
         return result
     if endpoint == '/api/export':
         section = p.get('section', 'usage')
+        try:
+            proto = int(p.get('proto', 0) or 0)
+        except (TypeError, ValueError):
+            proto = 0
         if section == 'usage':
-            return dict(meta=index_meta(con), usage=[dict(r) for r in con.execute(
+            result = dict(meta=index_meta(con), usage=[dict(r) for r in con.execute(
                 'SELECT day,agent,model,new,cc,cr,out,msgs FROM usage ORDER BY day,agent,model')],
                 sessions=[dict(r) for r in con.execute(
                     'SELECT agent,session,new,cc,cr,out,msgs FROM session_usage ORDER BY agent,session')])
+            if proto >= EXPORT_PROTOCOL:
+                epoch = meta_value(con, 'export_epoch', '') or ''
+                floor = int(meta_value(con, 'changes_pruned_through', 0) or 0)
+                seq = max(con.execute('SELECT COALESCE(MAX(seq),0) FROM turn_changes').fetchone()[0], floor)
+                try:
+                    since = int(p.get('since', 0) or 0)
+                except ValueError:
+                    raise ValueError('since 须为整数')
+                if since < 0:
+                    raise ValueError('since 须为非负整数')
+                full_required = p.get('epoch') != epoch or since < floor
+                result.update(protocol=EXPORT_PROTOCOL, epoch=epoch, change_seq=seq,
+                              changes_floor=floor, full_required=full_required)
+                if not full_required:
+                    latest = {}
+                    for row in con.execute(
+                            'SELECT identity,deleted FROM turn_changes WHERE seq>? ORDER BY seq', (since,)):
+                        latest[row['identity']] = row['deleted']
+                    result['changes'] = [dict(identity=identity, deleted=bool(deleted))
+                                         for identity, deleted in latest.items()]
+            return result
         if section == 'turns':
+            def finish_rows(rows):
+                revision = meta_value(con, 'export_revision') if proto < EXPORT_PROTOCOL else ''
+                terms = defaultdict(list)
+                if rows:
+                    marks = ','.join('?' * len(rows))
+                    for term_row in con.execute(
+                            f'SELECT turn_id,term,count FROM terms WHERE turn_id IN ({marks}) ORDER BY term',
+                            [row['id'] for row in rows]):
+                        terms[term_row['turn_id']].append(dict(term=term_row['term'], count=term_row['count']))
+                for row in rows:
+                    # 旧协议把 revision 混入指纹；proto=2 改用稳定指纹 + 变化日志。
+                    if revision:
+                        row['fingerprint'] = hashlib.sha1(f"{revision}:{row['fingerprint']}".encode()).hexdigest()[:16]
+                    row['output'] = json.loads(row['output'])
+                    row['terms'] = terms[row['id']]
+                return rows
+            raw_identities = p.get('identities')
+            if raw_identities is not None:
+                if proto < EXPORT_PROTOCOL:
+                    raise ValueError('identities 仅支持 proto=2')
+                wanted = [value.strip() for value in raw_identities.split(',') if value.strip()]
+                if not wanted:
+                    return dict(turns=[], protocol=EXPORT_PROTOCOL)
+                if len(wanted) > 500:
+                    raise ValueError('identities 每批最多 500 个')
+                marks = ','.join('?' * len(wanted))
+                rows = [dict(r) for r in con.execute(
+                    'SELECT id,agent,session,model,timestamp,input,output,source,fingerprint,identity'
+                    f' FROM turns WHERE identity IN ({marks}) ORDER BY id', wanted)]
+                return dict(turns=finish_rows(rows), protocol=EXPORT_PROTOCOL)
             try:
                 cursor = int(p.get('cursor', 0) or 0)
             except ValueError:
                 raise ValueError('cursor 须为整数')
             limit = positive(p, 'limit', 100, 500)
+            cols = 'id,agent,session,model,timestamp,input,output,source,fingerprint'
+            if proto >= EXPORT_PROTOCOL:
+                cols += ',identity'
             rows = [dict(r) for r in con.execute(
-                'SELECT id,agent,session,model,timestamp,input,output,source,fingerprint FROM turns WHERE id>? ORDER BY id LIMIT ?',
-                (cursor, limit + 1))]
+                f'SELECT {cols} FROM turns WHERE id>? ORDER BY id LIMIT ?', (cursor, limit + 1))]
             more = len(rows) > limit
-            rows = rows[:limit]
-            revision = meta_value(con, 'export_revision')
-            terms = defaultdict(list)
-            if rows:
-                marks = ','.join('?' * len(rows))
-                for row in con.execute(
-                        f'SELECT turn_id,term,count FROM terms WHERE turn_id IN ({marks}) ORDER BY term',
-                        [row['id'] for row in rows]):
-                    terms[row['turn_id']].append(dict(term=row['term'], count=row['count']))
-            for row in rows:
-                # 既有轮次改变时让所有游标的探针失效；旧版同步方也能按原协议全量重拉。
-                if revision:
-                    row['fingerprint'] = hashlib.sha1(f"{revision}:{row['fingerprint']}".encode()).hexdigest()[:16]
-                row['output'] = json.loads(row['output'])
-                row['terms'] = terms[row['id']]
+            rows = finish_rows(rows[:limit])
             result = dict(turns=rows, cursor=rows[-1]['id'] if more else None)
+            if proto >= EXPORT_PROTOCOL:
+                result['protocol'] = EXPORT_PROTOCOL
             if not cursor:
                 result['meta'] = index_meta(con)
             return result
@@ -1598,17 +1814,39 @@ def query(con, endpoint, p, exclude=(), writable=True, sources=None):
     raise ValueError('未知接口')
 
 
+def accepts_gzip(header):
+    for token in (header or '').split(','):
+        parts = [part.strip() for part in token.split(';')]
+        if parts[0].casefold() != 'gzip':
+            continue
+        quality = 1.0
+        for param in parts[1:]:
+            key, _, value = param.partition('=')
+            if key.strip().casefold() == 'q':
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+        if quality > 0:
+            return True
+    return False
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allowed_names = LOOPBACK
 
 
 class Handler(BaseHTTPRequestHandler):
-    def respond(self, code, body, mime='application/json; charset=utf-8', cache=None, etag=None):
+    def respond(self, code, body, mime='application/json; charset=utf-8', cache=None, etag=None, gzip_body=False):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header('Content-Type', mime)
+        if gzip_body:
+            body = gzip.compress(body, compresslevel=6)
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', cache or 'no-store')
         if etag:
@@ -1672,7 +1910,8 @@ class Handler(BaseHTTPRequestHandler):
                         result = query(con, parsed.path, p, excluded_words(), self.is_local(), sources)
                     finally:
                         close_sources(sources)
-                return self.respond(200, result)
+                gzip_body = parsed.path == '/api/export' and accepts_gzip(self.headers.get('Accept-Encoding'))
+                return self.respond(200, result, gzip_body=gzip_body)
             assets = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/style.css': ('style.css', 'text/css'), '/favicon.ico': ('favicon.ico', 'image/x-icon')}
             if parsed.path not in assets:
                 return self.respond(404, {'error': '未找到页面'})

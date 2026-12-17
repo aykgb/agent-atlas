@@ -107,7 +107,7 @@
 
 <important if="you are modifying remote import (remotes.json, /api/export, sync_remote)">
 - 本机索引只含本机数据；每台远端一个 `.stats/remote-*.sqlite`。停用只在查询时排除、不删数据，移除才删文件。
-- 汇入由本地服务主动 GET 远端 `/api/export`：按 cursor + 轮次指纹增量，远端重建时自动全量重拉；失败整事务回滚并记入该远端库的 `sync_error`。
+- 汇入由本地服务主动 GET 远端 `/api/export`：协议 `proto=2` 按 `turn_changes` 变化日志 + cursor + identity 定点补拉，旧服务端自动回退原游标指纹协议；变化日志裁剪、远端重建/世代（`export_epoch`）变化、探针失效时全量重拉；仅用量远端跳过 turns；导出支持 gzip 协商。失败整事务回滚并记入该远端库的 `sync_error`。
 - 查询时合并本机与启用中的远端（用量/会话/词频按勾选）；轮次 id 形如 `<key>:<id>`，详情按前缀路由。
 - 勾选 words 隐含 search：词频轮次必须可搜索、可打开。
 - `remotes.json` 是本地个人配置（gitignore）；读写它的 `/api/remotes`、`/api/sync` 同属写操作，仅限本机（见「网络与访问边界」）。
